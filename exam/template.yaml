@@ -95,6 +95,7 @@ Resources:
       AutoScalingGroupName: !Sub "exam-r${RunId}-gpu"
       MinSize: "0"
       MaxSize: "8"
+      NewInstancesProtectedFromScaleIn: true   # ECS 가 태스크가 도는 인스턴스만 보호 (빈 인스턴스부터 줄인다)
       VPCZoneIdentifier: !Ref SubnetIds
       LaunchTemplate:
         LaunchTemplateId: !Ref HostTemplate
@@ -105,7 +106,7 @@ Resources:
       Name: !Sub "exam-r${RunId}-gpu"
       AutoScalingGroupProvider:
         AutoScalingGroupArn: !Ref HostGroup
-        ManagedTerminationProtection: DISABLED
+        ManagedTerminationProtection: ENABLED
         ManagedScaling: {Status: ENABLED, TargetCapacity: 100, MinimumScalingStepSize: 1, MaximumScalingStepSize: 8, InstanceWarmupPeriod: 90}
   ClusterCapacity:
     Type: AWS::ECS::ClusterCapacityProviderAssociations
@@ -264,6 +265,46 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref FastScaleOut]
+
+  # 한가해지면 빨리 줄이기: 목표 추적·관리형 확장은 축소에 15분이 걸려 6분짜리 한가 구간에 8대가 그대로 남는다.
+  # 진입점 전체 요청이 1분에 500건 미만(2단계 1,000건 · 한가 100건 사이)이면 바로 최소 대수로 줄인다.
+  # 인스턴스는 태스크가 빠진 것부터 끝낸다 (관리형 종료 보호).
+  IdleScaleIn:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: idle-scale-in
+      PolicyType: StepScaling
+      ScalingTargetId: !Ref Scaling
+      StepScalingPolicyConfiguration:
+        AdjustmentType: ExactCapacity
+        Cooldown: 60
+        MetricAggregationType: Average
+        StepAdjustments:
+          - {MetricIntervalUpperBound: 0, ScalingAdjustment: !Ref MinTasks}
+  HostIdleScaleIn:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref HostGroup
+      PolicyType: StepScaling
+      AdjustmentType: ExactCapacity
+      MetricAggregationType: Average
+      StepAdjustments:
+        - {MetricIntervalUpperBound: 0, ScalingAdjustment: !Ref MinTasks}
+  IdleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "exam-r${RunId}-requests-idle"
+      Namespace: AWS/ApplicationELB
+      MetricName: RequestCount
+      Dimensions:
+        - {Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName}
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 500
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref IdleScaleIn, !Ref HostIdleScaleIn]
 
   # ── 관측 ──
   UnhealthyAlarm:

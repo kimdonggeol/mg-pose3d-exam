@@ -8,12 +8,13 @@
   검출과 자세는 서로 다른 CUDA 스트림에서 겹쳐 돈다.
 
 과부하: 처리 대기 중인 요청 수가 '최근 처리량 × MAX_WAIT_S' 를 넘으면 바로 503 을 돌려준다.
-(10초 제한 안에 못 끝낼 요청을 붙잡고 있으면 뒤 요청까지 모두 늦어지므로)
+대기열을 GPU 한두 번 분량으로만 두어, 받아 준 요청은 과부하 중에도 약 0.3초 안에 끝낸다.
+(대기열을 길게 두면 처리량은 몇 % 늘지만 받아 준 요청이 모두 1초 넘게 기다린다)
 
 환경 변수
   DET_ENGINE   검출 엔진 (분할이면 "bb.plan,nh.plan")  기본 /app/engines/det_bb.plan,/app/engines/det_nh.plan
   POSE_ENGINE  자세 엔진                               기본 /app/engines/pose.plan
-  PORT 8080 · DET_BATCH 8 · POSE_BATCH 16 · MAX_WAIT_S 1.5 · MIN_INFLIGHT 16 · CPU_THREADS 3
+  PORT 8080 · DET_BATCH 4 · POSE_BATCH 16 · MAX_WAIT_S 0.3 · MIN_INFLIGHT 7 · CPU_THREADS 3
 """
 import asyncio
 import json
@@ -49,10 +50,10 @@ ENV = os.environ.get
 DET_ENGINE = ENV("DET_ENGINE", "/app/engines/det_bb.plan,/app/engines/det_nh.plan")
 POSE_ENGINE = ENV("POSE_ENGINE", "/app/engines/pose.plan")
 PORT = int(ENV("PORT", "8080"))
-DET_BATCH = int(ENV("DET_BATCH", "8"))
+DET_BATCH = int(ENV("DET_BATCH", "4"))
 POSE_BATCH = int(ENV("POSE_BATCH", "16"))
-MAX_WAIT_S = float(ENV("MAX_WAIT_S", "1.5"))
-MIN_INFLIGHT = int(ENV("MIN_INFLIGHT", "16"))
+MAX_WAIT_S = float(ENV("MAX_WAIT_S", "0.3"))
+MIN_INFLIGHT = int(ENV("MIN_INFLIGHT", "7"))
 CPU_THREADS = int(ENV("CPU_THREADS", "3"))
 MAX_BODY = 20 * 1024 * 1024
 
