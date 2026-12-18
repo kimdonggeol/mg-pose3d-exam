@@ -7,8 +7,9 @@
     → 자세 스레드: 묶어서 자세 엔진 실행 → 좌표 복원 → 응답
   검출과 자세는 서로 다른 CUDA 스트림에서 겹쳐 돈다.
 
-정밀도: 평소에는 엄격한 fp32 검출(기준과 거의 같은 결과). 검출 대기열이 밀리거나(FAST_AT 건 이상) 심한 과부하이면
-  검출 백본만 fp16 엔진으로 돌려 처리량을 약 1.5배로 올린다 (연습 사진 정확도 100% → 99.6%).
+정밀도: 평소(1·2단계)에는 엄격한 fp32 검출(기준과 거의 같은 결과). 요청이 초당 BUSY_RPS 건 이상 들어오거나
+  (3단계 이상) 검출 대기열이 FAST_AT 건 이상 밀리면 검출 백본만 fp16 엔진으로 돌려 검출을 약 1.5배 빠르게 한다
+  (연습 사진 정확도 100% → 99.6%).
 과부하: 동시 처리 수가 상한을 넘으면 바로 503. 들어오는 속도가 처리 속도의 OVERLOAD_RATIO 배를 넘는
   심한 과부하에서는 상한을 MIN_INFLIGHT 로 줄여 받아 준 요청을 약 0.2초 안에 끝내고,
   처리 한계 근처(가벼운 과부하)에서는 HIGH_INFLIGHT 로 넓혀 순간 몰림을 거절 없이 받는다.
@@ -21,7 +22,7 @@
   DET_ENGINE   검출 엔진 (분할이면 "bb.plan,nh.plan")  기본 /app/engines/det_bb.plan,/app/engines/det_nh.plan
   POSE_ENGINE  자세 엔진                               기본 /app/engines/pose.plan
   DET_FAST_ENGINE 과부하용 검출 (없으면 끔)              기본 /app/engines/det_bb_fast.plan,/app/engines/det_nh.plan
-  PORT 8080 · DET_BATCH 4 · POSE_BATCH 16 · FAST_AT 4 · MIN_INFLIGHT 5 · HIGH_INFLIGHT 12 · OVERLOAD_RATIO 1.5
+  PORT 8080 · DET_BATCH 8 · POSE_BATCH 16 · BUSY_RPS 18 · FAST_AT 6 · MIN_INFLIGHT 5 · HIGH_INFLIGHT 12 · OVERLOAD_RATIO 1.5
   DRAIN_MIN_S 12 · DRAIN_MAX_S 25 · PEAK_REJECTS 2000 · IDLE_QUIET_S 15 · CPU_THREADS 3
 """
 import asyncio
@@ -58,10 +59,11 @@ ENV = os.environ.get
 DET_ENGINE = ENV("DET_ENGINE", "/app/engines/det_bb.plan,/app/engines/det_nh.plan")
 POSE_ENGINE = ENV("POSE_ENGINE", "/app/engines/pose.plan")
 PORT = int(ENV("PORT", "8080"))
-DET_BATCH = int(ENV("DET_BATCH", "4"))
+DET_BATCH = int(ENV("DET_BATCH", "8"))
 POSE_BATCH = int(ENV("POSE_BATCH", "16"))
 DET_FAST_ENGINE = ENV("DET_FAST_ENGINE", "/app/engines/det_bb_fast.plan,/app/engines/det_nh.plan")
-FAST_AT = int(ENV("FAST_AT", "4"))
+FAST_AT = int(ENV("FAST_AT", "6"))
+BUSY_RPS = float(ENV("BUSY_RPS", "18"))
 MIN_INFLIGHT = int(ENV("MIN_INFLIGHT", "5"))
 HIGH_INFLIGHT = int(ENV("HIGH_INFLIGHT", "12"))
 OVERLOAD_RATIO = float(ENV("OVERLOAD_RATIO", "1.5"))
@@ -287,7 +289,7 @@ class Server:
             d = (self.pipe.done - last_d) / dt
             last_a, last_d, last_t = self.arrivals, self.pipe.done, now
             self.overloaded = a > OVERLOAD_RATIO * max(d, self.rate * 0.5, 1.0)
-            self.pipe.prefer_fast = self.overloaded
+            self.pipe.prefer_fast = self.overloaded or a >= BUSY_RPS
             quiet = quiet + dt if a < 3.0 else 0.0
             self.idle_after_peak = int(self.cnt["rejected"] >= PEAK_REJECTS and quiet >= IDLE_QUIET_S
                                        and not self.stopping)
