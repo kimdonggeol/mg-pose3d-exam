@@ -13,7 +13,7 @@ Parameters:
   ReferenceImageUri: {Type: String}
   ImageInference: {Type: String}
   EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
-  MinTasks: {Type: Number, Default: 2}      # 한 대가 꺼져도 남는 대수
+  MinTasks: {Type: Number, Default: 2}      # 시작 대수 — 한 대가 꺼져도 남는 대수
   MaxTasks: {Type: Number, Default: 8}      # GPU 상한 8대
 
 Resources:
@@ -95,7 +95,6 @@ Resources:
       AutoScalingGroupName: !Sub "exam-r${RunId}-gpu"
       MinSize: "0"
       MaxSize: "8"
-      NewInstancesProtectedFromScaleIn: true   # ECS 가 태스크가 도는 인스턴스만 보호 (빈 인스턴스부터 줄인다)
       VPCZoneIdentifier: !Ref SubnetIds
       LaunchTemplate:
         LaunchTemplateId: !Ref HostTemplate
@@ -106,7 +105,7 @@ Resources:
       Name: !Sub "exam-r${RunId}-gpu"
       AutoScalingGroupProvider:
         AutoScalingGroupArn: !Ref HostGroup
-        ManagedTerminationProtection: ENABLED
+        ManagedTerminationProtection: DISABLED   # 한가 축소 때 ASG 가 바로 끌 수 있게
         ManagedScaling: {Status: ENABLED, TargetCapacity: 100, MinimumScalingStepSize: 1, MaximumScalingStepSize: 8, InstanceWarmupPeriod: 90}
   ClusterCapacity:
     Type: AWS::ECS::ClusterCapacityProviderAssociations
@@ -135,6 +134,7 @@ Resources:
         - Name: inference
           Image: !Ref ImageInference
           Essential: true
+          StopTimeout: 30          # 종료 신호 후 요청을 끝까지 처리할 시간 (서버는 최대 25초 처리 후 종료)
           User: "10001"
           ReadonlyRootFilesystem: true
           Privileged: false
@@ -219,7 +219,7 @@ Resources:
       ServiceNamespace: ecs
       ScalableDimension: ecs:service:DesiredCount
       ResourceId: !Sub "service/${Cluster}/${Service.Name}"
-      MinCapacity: !Ref MinTasks
+      MinCapacity: 0           # 한가 구간에 0대까지 (평소 축소는 하지 않음 — 아래 정책들)
       MaxCapacity: !Ref MaxTasks
   ScalingPolicy:
     Type: AWS::ApplicationAutoScaling::ScalingPolicy
@@ -231,13 +231,14 @@ Resources:
         TargetValue: 700       # 대상 1개가 1분에 받는 요청 수. L4 1대 처리 한계 추정 900~1,300건/분의 약 60~75%
         ScaleOutCooldown: 30
         ScaleInCooldown: 120
+        DisableScaleIn: true   # 축소는 한가 경보만 맡는다 (부하 중 대수를 줄이지 않음)
         PredefinedMetricSpecification:
           PredefinedMetricType: ALBRequestCountPerTarget
           ResourceLabel: !Sub "${Alb.LoadBalancerFullName}/${Targets.TargetGroupFullName}"
 
   # 빠른 확장: 목표 추적은 3분 연속 초과해야 움직이고 새 GPU 인스턴스는 뜨는 데 수 분 걸리므로,
   # 2단계가 시작되면(1분 확인) 바로 최대 대수로 늘려 3단계 시작 전에 준비를 끝낸다
-  # (여러 정책이 있으면 가장 큰 용량을 고른다 — 축소는 목표 추적 정책이 맡는다)
+  # (여러 정책이 있으면 가장 큰 용량을 고른다 — 축소는 아래 한가 경보가 맡는다)
   FastScaleOut:
     Type: AWS::ApplicationAutoScaling::ScalingPolicy
     Properties:
@@ -266,44 +267,54 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: [!Ref FastScaleOut]
 
-  # 한가해지면 빨리 줄이기: 목표 추적·관리형 확장은 축소에 15분이 걸려 6분짜리 한가 구간에 8대가 그대로 남는다.
-  # 진입점 전체 요청이 1분에 500건 미만(2단계 1,000건 · 한가 100건 사이)이면 바로 최소 대수로 줄인다.
-  # 인스턴스는 태스크가 빠진 것부터 끝낸다 (관리형 종료 보호).
+  # 한가해지면 GPU 0대로: 한가 구간(분당 100건) 요청은 성공률 채점에서 빠지고 비용만 센다.
+  # 서버가 큰 과부하(누적 거절 2,000건 이상)를 겪은 뒤 15초 넘게 요청이 거의 없으면 "idle_after_peak" 로그를
+  # 2초마다 남긴다 → 로그 지표 필터 → 경보(1분) → 서비스·인스턴스를 0대로. 1단계(분당 100건)는 과부하 전이라 줄지 않는다.
+  # 목표 추적·관리형 확장은 축소에 15분이 걸려 6분짜리 한가 구간에 맞지 않는다.
+  IdleMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref Logs
+      FilterPattern: '{ $.event = "idle_after_peak" }'
+      MetricTransformations:
+        - MetricName: IdleAfterPeak
+          MetricNamespace: !Sub "exam-r${RunId}-pose3d"
+          MetricValue: "1"
+          Unit: Count
   IdleScaleIn:
     Type: AWS::ApplicationAutoScaling::ScalingPolicy
     Properties:
-      PolicyName: idle-scale-in
+      PolicyName: idle-scale-to-zero
       PolicyType: StepScaling
       ScalingTargetId: !Ref Scaling
       StepScalingPolicyConfiguration:
         AdjustmentType: ExactCapacity
         Cooldown: 60
-        MetricAggregationType: Average
+        MetricAggregationType: Maximum
         StepAdjustments:
-          - {MetricIntervalUpperBound: 0, ScalingAdjustment: !Ref MinTasks}
+          - {MetricIntervalLowerBound: 0, ScalingAdjustment: 0}
   HostIdleScaleIn:
     Type: AWS::AutoScaling::ScalingPolicy
     Properties:
       AutoScalingGroupName: !Ref HostGroup
       PolicyType: StepScaling
       AdjustmentType: ExactCapacity
-      MetricAggregationType: Average
+      MetricAggregationType: Maximum
       StepAdjustments:
-        - {MetricIntervalUpperBound: 0, ScalingAdjustment: !Ref MinTasks}
+        - {MetricIntervalLowerBound: 0, ScalingAdjustment: 0}
   IdleAlarm:
     Type: AWS::CloudWatch::Alarm
+    DependsOn: IdleMetric
     Properties:
-      AlarmName: !Sub "exam-r${RunId}-requests-idle"
-      Namespace: AWS/ApplicationELB
-      MetricName: RequestCount
-      Dimensions:
-        - {Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName}
+      AlarmName: !Sub "exam-r${RunId}-idle-after-peak"
+      Namespace: !Sub "exam-r${RunId}-pose3d"
+      MetricName: IdleAfterPeak
       Statistic: Sum
       Period: 60
       EvaluationPeriods: 1
-      Threshold: 500
-      ComparisonOperator: LessThanThreshold
-      TreatMissingData: breaching
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
       AlarmActions: [!Ref IdleScaleIn, !Ref HostIdleScaleIn]
 
   # ── 관측 ──
