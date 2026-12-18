@@ -1,0 +1,10 @@
+# GPU 추론 이미지 (개발·벤치마크용 1차본)
+#   CUDA 12.8 런타임(pip) + PyTorch(cu128) + TensorRT 10 — RTX 5070 Ti(sm_120) · L4(sm_89) · T4(sm_75) 모두 지원
+#   시험장 GPU AMI 드라이버 580(CUDA 13.0 이하)에서 cu12 런타임이 돈다.
+FROM python:3.12-slim
+
+ENV PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+RUN pip install --index-url https://download.pytorch.org/whl/cu128 "torch==2.9.*" "torchvision==0.24.*" \
+    && pip install "tensorrt-cu12==10.13.*" "numpy<3" "opencv-python-headless==4.12.*"
+
+WORKDIR /app

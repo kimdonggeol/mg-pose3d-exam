@@ -1,0 +1,3 @@
+# 기준 이미지 + ONNX 도구 (내보내기 · CPU 검증용)
+FROM pose3d_reference
+RUN pip install "onnx==1.16.2" "onnxruntime==1.19.2" "numpy<2"

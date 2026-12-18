@@ -1,0 +1,313 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: 3D 자세 추론 — internal ALB → ECS(EC2 g6.xlarge, L4) TensorRT 서비스, 요청 수 기준 자동 확장
+
+Parameters:
+  VpcId: {Type: "AWS::EC2::VPC::Id"}
+  SubnetIds: {Type: "List<AWS::EC2::Subnet::Id>"}
+  ClientSecurityGroupId: {Type: "AWS::EC2::SecurityGroup::Id"}
+  EndpointSecurityGroupId: {Type: "AWS::EC2::SecurityGroup::Id"}
+  S3PrefixListId: {Type: String}
+  RunId: {Type: String}
+  TaskExecutionRoleArn: {Type: String}
+  InstanceProfileArn: {Type: String}
+  ReferenceImageUri: {Type: String}
+  ImageInference: {Type: String}
+  EcsGpuAmiId: {Type: "AWS::EC2::Image::Id"}
+  MinTasks: {Type: Number, Default: 2}      # 한 대가 꺼져도 남는 대수
+  MaxTasks: {Type: Number, Default: 8}      # GPU 상한 8대
+
+Resources:
+  # ── 보안그룹: 클라이언트 → ALB → 서비스. 호스트는 AWS 엔드포인트로만 나간다 ──
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "exam-r${RunId}-alb"
+      GroupDescription: entry - internal ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref ClientSecurityGroupId}
+  ServiceSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "exam-r${RunId}-service"
+      GroupDescription: inference tasks
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - {IpProtocol: "-1", CidrIp: 127.0.0.1/32}
+  HostSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "exam-r${RunId}-host"
+      GroupDescription: GPU hosts - AWS endpoints only
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationSecurityGroupId: !Ref EndpointSecurityGroupId}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, DestinationPrefixListId: !Ref S3PrefixListId}
+  AlbToService:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSg
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      DestinationSecurityGroupId: !Ref ServiceSg
+  ServiceFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref ServiceSg
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !Ref AlbSg
+
+  # ── GPU 호스트 ──
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "exam-r${RunId}-cluster"
+      ClusterSettings:
+        - {Name: containerInsights, Value: enabled}
+  HostTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "exam-r${RunId}-gpu"
+      LaunchTemplateData:
+        ImageId: !Ref EcsGpuAmiId
+        InstanceType: g6.xlarge
+        IamInstanceProfile: {Arn: !Ref InstanceProfileArn}
+        SecurityGroupIds: [!Ref HostSg]
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: {VolumeSize: 100, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            cat >> /etc/ecs/ecs.config <<EOF
+            ECS_CLUSTER=exam-r${RunId}-cluster
+            ECS_ENABLE_GPU_SUPPORT=true
+            ECS_AWSVPC_BLOCK_IMDS=true
+            ECS_DISABLE_PRIVILEGED=true
+            EOF
+  HostGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub "exam-r${RunId}-gpu"
+      MinSize: "0"
+      MaxSize: "8"
+      VPCZoneIdentifier: !Ref SubnetIds
+      LaunchTemplate:
+        LaunchTemplateId: !Ref HostTemplate
+        Version: !GetAtt HostTemplate.LatestVersionNumber
+  HostCapacity:
+    Type: AWS::ECS::CapacityProvider
+    Properties:
+      Name: !Sub "exam-r${RunId}-gpu"
+      AutoScalingGroupProvider:
+        AutoScalingGroupArn: !Ref HostGroup
+        ManagedTerminationProtection: DISABLED
+        ManagedScaling: {Status: ENABLED, TargetCapacity: 100, MinimumScalingStepSize: 1, MaximumScalingStepSize: 8, InstanceWarmupPeriod: 90}
+  ClusterCapacity:
+    Type: AWS::ECS::ClusterCapacityProviderAssociations
+    Properties:
+      Cluster: !Ref Cluster
+      CapacityProviders: [!Ref HostCapacity]
+      DefaultCapacityProviderStrategy:
+        - {CapacityProvider: !Ref HostCapacity, Weight: 1}
+
+  # ── 추론 서비스 ──
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/exam-run/r${RunId}/inference"
+      RetentionInDays: 7
+  Task:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "exam-r${RunId}-inference"
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [EC2]
+      Cpu: "3072"
+      Memory: "12288"
+      ExecutionRoleArn: !Ref TaskExecutionRoleArn
+      ContainerDefinitions:
+        - Name: inference
+          Image: !Ref ImageInference
+          Essential: true
+          User: "10001"
+          ReadonlyRootFilesystem: true
+          Privileged: false
+          PortMappings: [{ContainerPort: 8080, Protocol: tcp}]
+          ResourceRequirements: [{Type: GPU, Value: "1"}]
+          LinuxParameters:
+            InitProcessEnabled: true
+            Capabilities: {Drop: [ALL]}
+            SharedMemorySize: 1024
+            Tmpfs: [{ContainerPath: /tmp, Size: 2048, MountOptions: [rw, nosuid, nodev]}]
+          HealthCheck:
+            Command: [CMD-SHELL, "python -c \"import urllib.request as u; u.urlopen('http://127.0.0.1:8080/health', timeout=3)\""]
+            Interval: 15
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 180
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref Logs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: inference
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "exam-r${RunId}-alb"
+      Scheme: internal
+      Type: application
+      Subnets: !Ref SubnetIds
+      SecurityGroups: [!Ref AlbSg]
+  Targets:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "exam-r${RunId}-tg"
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 5
+      HealthCheckTimeoutSeconds: 3
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: "15"}
+        - {Key: load_balancing.algorithm.type, Value: least_outstanding_requests}
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - {Type: forward, TargetGroupArn: !Ref Targets}
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: [Listener, ClusterCapacity]
+    Properties:
+      ServiceName: !Sub "exam-r${RunId}-inference"
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref Task
+      DesiredCount: !Ref MinTasks
+      HealthCheckGracePeriodSeconds: 120
+      CapacityProviderStrategy:
+        - {CapacityProvider: !Ref HostCapacity, Weight: 1}
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref ServiceSg]
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - {ContainerName: inference, ContainerPort: 8080, TargetGroupArn: !Ref Targets}
+
+  # ── 자동 확장: 대상 1개당 요청 수 ──
+  Scaling:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${Service.Name}"
+      MinCapacity: !Ref MinTasks
+      MaxCapacity: !Ref MaxTasks
+  ScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: requests-per-target
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref Scaling
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 700       # 대상 1개가 1분에 받는 요청 수. L4 1대 처리 한계 추정 900~1,300건/분의 약 60~75%
+        ScaleOutCooldown: 30
+        ScaleInCooldown: 120
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Sub "${Alb.LoadBalancerFullName}/${Targets.TargetGroupFullName}"
+
+  # 빠른 확장: 목표 추적은 3분 연속 초과해야 움직이고 새 GPU 인스턴스는 뜨는 데 수 분 걸리므로,
+  # 2단계가 시작되면(1분 확인) 바로 최대 대수로 늘려 3단계 시작 전에 준비를 끝낸다
+  # (여러 정책이 있으면 가장 큰 용량을 고른다 — 축소는 목표 추적 정책이 맡는다)
+  FastScaleOut:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: fast-scale-out
+      PolicyType: StepScaling
+      ScalingTargetId: !Ref Scaling
+      StepScalingPolicyConfiguration:
+        AdjustmentType: ChangeInCapacity
+        Cooldown: 60
+        MetricAggregationType: Maximum
+        StepAdjustments:
+          - {MetricIntervalLowerBound: 0, ScalingAdjustment: 8}     # 최대(8대)까지 한 번에
+  FastScaleOutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "exam-r${RunId}-requests-high"
+      Namespace: AWS/ApplicationELB
+      MetricName: RequestCountPerTarget
+      Dimensions:
+        - {Name: TargetGroup, Value: !GetAtt Targets.TargetGroupFullName}
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 400        # 대상 1개가 1분에 400건 초과 = 2단계(분당 1,000건) 시작. 3단계(분당 10,000건) 전에 8대를 맞춘다
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref FastScaleOut]
+
+  # ── 관측 ──
+  UnhealthyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "exam-r${RunId}-unhealthy-targets"
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - {Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName}
+        - {Name: TargetGroup, Value: !GetAtt Targets.TargetGroupFullName}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  ErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "exam-r${RunId}-5xx"
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_ELB_5XX_Count
+      Dimensions:
+        - {Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName}
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 50
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "exam-r${RunId}-overview"
+      DashboardBody: !Sub |
+        {"widgets": [
+          {"type": "metric", "width": 12, "height": 6, "properties": {"region": "${AWS::Region}", "title": "요청 · 5xx", "stat": "Sum", "period": 60,
+            "metrics": [["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${Alb.LoadBalancerFullName}"],
+                        ["AWS/ApplicationELB", "HTTPCode_ELB_5XX_Count", "LoadBalancer", "${Alb.LoadBalancerFullName}"]]}},
+          {"type": "metric", "width": 12, "height": 6, "properties": {"region": "${AWS::Region}", "title": "응답 시간 p95", "stat": "p95", "period": 60,
+            "metrics": [["AWS/ApplicationELB", "TargetResponseTime", "LoadBalancer", "${Alb.LoadBalancerFullName}"]]}}
+        ]}
+
+Outputs:
+  EndpointUrl:
+    Value: !Sub "http://${Alb.DNSName}"
