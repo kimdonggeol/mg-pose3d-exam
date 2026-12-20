@@ -22,8 +22,12 @@
   DET_ENGINE   검출 엔진 (분할이면 "bb.plan,nh.plan")  기본 /app/engines/det_bb.plan,/app/engines/det_nh.plan
   POSE_ENGINE  자세 엔진                               기본 /app/engines/pose.plan
   DET_FAST_ENGINE 과부하용 검출 (없으면 끔)              기본 /app/engines/det_bb_fast.plan,/app/engines/det_nh.plan
+  DET_SHAPES   square(기본) | bucket — bucket 이면 사진 비율에 맞춰 640×480 · 480×640 · 640×640 중 가장 작은 검출 입력을 쓴다
+               (패딩 계산 절감, 같은 배율이라 상자 동일). 해당 엔진이 없으면 square 로 돌아간다.
+  DET_ENGINE_L/DET_ENGINE_P (가로 480×640 · 세로 640×480 검출), DET_FAST_ENGINE_L/_P (과부하용)
   PORT 8080 · DET_BATCH 8 · POSE_BATCH 16 · BUSY_RPS 18 · FAST_AT 6 · MIN_INFLIGHT 5 · HIGH_INFLIGHT 12 · OVERLOAD_RATIO 1.5
-  DRAIN_MIN_S 12 · DRAIN_MAX_S 25 · PEAK_REJECTS 2000 · IDLE_QUIET_S 15 · CPU_THREADS 3
+  DRAIN_MIN_S 12 · DRAIN_MAX_S 25 · PEAK_REJECTS 2000 · IDLE_QUIET_S 10 · CPU_THREADS 3
+  SCALE_OUT_RPS 4 · SCALE_OUT_AFTER_S 300 · SCALE_OUT_RESET_S 20
 """
 import asyncio
 import json
@@ -62,6 +66,14 @@ PORT = int(ENV("PORT", "8080"))
 DET_BATCH = int(ENV("DET_BATCH", "8"))
 POSE_BATCH = int(ENV("POSE_BATCH", "16"))
 DET_FAST_ENGINE = ENV("DET_FAST_ENGINE", "/app/engines/det_bb_fast.plan,/app/engines/det_nh.plan")
+DET_SHAPES = ENV("DET_SHAPES", "square")
+SHAPE_ENGINES = {   # 입력 (h,w) → (평소 엔진, 과부하용 엔진)
+    (480, 640): (ENV("DET_ENGINE_L", "/app/engines/det_bb_480x640.plan,/app/engines/det_nh_480x640.plan"),
+                 ENV("DET_FAST_ENGINE_L", "/app/engines/det_bb_fast_480x640.plan,/app/engines/det_nh_480x640.plan")),
+    (640, 480): (ENV("DET_ENGINE_P", "/app/engines/det_bb_640x480.plan,/app/engines/det_nh_640x480.plan"),
+                 ENV("DET_FAST_ENGINE_P", "/app/engines/det_bb_fast_640x480.plan,/app/engines/det_nh_640x480.plan")),
+}
+SQ = (640, 640)
 FAST_AT = int(ENV("FAST_AT", "6"))
 BUSY_RPS = float(ENV("BUSY_RPS", "18"))
 MIN_INFLIGHT = int(ENV("MIN_INFLIGHT", "5"))
@@ -70,7 +82,10 @@ OVERLOAD_RATIO = float(ENV("OVERLOAD_RATIO", "1.5"))
 DRAIN_MIN_S = float(ENV("DRAIN_MIN_S", "12"))
 DRAIN_MAX_S = float(ENV("DRAIN_MAX_S", "25"))
 PEAK_REJECTS = int(ENV("PEAK_REJECTS", "2000"))
-IDLE_QUIET_S = float(ENV("IDLE_QUIET_S", "15"))
+IDLE_QUIET_S = float(ENV("IDLE_QUIET_S", "10"))
+SCALE_OUT_RPS = float(ENV("SCALE_OUT_RPS", "4"))        # 태스크 1대가 이 속도 이상 받는 상태가 이어지면 확장 요청
+SCALE_OUT_AFTER_S = float(ENV("SCALE_OUT_AFTER_S", "300"))
+SCALE_OUT_RESET_S = float(ENV("SCALE_OUT_RESET_S", "20"))  # 이만큼 속도가 낮으면 지속 시간 초기화
 CPU_THREADS = int(ENV("CPU_THREADS", "3"))
 MAX_BODY = 20 * 1024 * 1024
 
@@ -87,7 +102,7 @@ class BadImage(Exception):
 
 
 class Job:
-    __slots__ = ("img", "det_in", "sf", "fut", "loop", "box", "center", "scale", "crop")
+    __slots__ = ("img", "det_in", "sf", "fut", "loop", "box", "center", "scale", "crop", "shape")
 
     def __init__(self, img, det_in, sf, fut, loop):
         self.img, self.det_in, self.sf, self.fut, self.loop = img, det_in, sf, fut, loop
@@ -112,15 +127,28 @@ def _take(q: queue.Queue, maxn: int) -> list:
 
 
 class Pipeline:
+    avail = {SQ}   # 쓸 수 있는 검출 입력 모양 (__init__ 에서 채움)
+
     def __init__(self):
         cv2.setNumThreads(1)
         self.det = Detector(DET_ENGINE)
         fast = [x for x in DET_FAST_ENGINE.split(",") if x]
         self.fast = Detector(DET_FAST_ENGINE) if fast and all(Path(x).exists() for x in fast) else None
+        # 모양별 검출 (SQ = 위의 640×640). 평소 엔진이 모두 있는 모양만 쓴다.
+        self.dets, self.fasts = {SQ: self.det}, {SQ: self.fast}
+        if DET_SHAPES == "bucket":
+            for shp, (spec, fspec) in SHAPE_ENGINES.items():
+                plans = [x for x in spec.split(",") if x]
+                if not (plans and all(Path(x).exists() for x in plans)):
+                    continue
+                fp = [x for x in fspec.split(",") if x]
+                self.dets[shp] = Detector(spec)
+                self.fasts[shp] = Detector(fspec) if self.fast and fp and all(Path(x).exists() for x in fp) else None
         self.fast_batches = 0  # fp16 검출로 돈 묶음 수 (로그용)
         self.prefer_fast = False  # 심한 과부하 중 (서버 제어 루프가 갱신)
         self.pose = Pose(POSE_ENGINE)
-        self.det_bs = min(DET_BATCH, self.det.max_batch)
+        Pipeline.avail = set(self.dets)
+        self.det_bs = min([DET_BATCH] + [d.max_batch for d in self.dets.values()])
         self.pose_bs = min(POSE_BATCH, self.pose.max_batch)
         self.det_stream, self.pose_stream = Stream(), Stream()
         self.det_q, self.pose_q = queue.Queue(), queue.Queue()
@@ -133,15 +161,17 @@ class Pipeline:
         """모든 배치 크기를 한 번씩 돌려 지연 초기화를 끝내고, 초당 처리 장수를 대략 잰다."""
         di = np.full((640, 640, 3), 114, np.uint8)
         pi = np.full((384, 288, 3), 114, np.uint8)
-        for b in range(1, self.det_bs + 1):
-            self.det([di] * b, self.det_stream)
-            if self.fast:
-                self.fast([di] * b, self.det_stream)
+        for shp in self.dets:
+            dd = np.full(shp + (3,), 114, np.uint8)
+            for b in range(1, self.det_bs + 1):
+                self.dets[shp]([dd] * b, self.det_stream)
+                if self.fasts[shp]:
+                    self.fasts[shp]([dd] * b, self.det_stream)
         for b in range(1, self.pose_bs + 1):
             self.pose([pi] * b, self.pose_stream)
         t0, n = time.perf_counter(), 0
         while time.perf_counter() - t0 < 2.0:
-            self.det([di] * self.det_bs, self.det_stream)
+            self.dets.get((480, 640), self.det)([np.full((480, 640, 3) if (480, 640) in self.dets else (640, 640, 3), 114, np.uint8)] * self.det_bs, self.det_stream)
             self.pose([pi] * self.det_bs, self.det_stream)
             n += self.det_bs
         return n / (time.perf_counter() - t0)
@@ -156,7 +186,18 @@ class Pipeline:
         img = cv2.imdecode(np.frombuffer(body, np.uint8), cv2.IMREAD_COLOR)
         if img is None or img.size == 0:
             raise BadImage("JPEG 디코딩 실패")
-        det_in, sf = pp.det_resize(img)
+        if DET_SHAPES != "bucket":
+            det_in, sf = pp.det_resize(img)
+            return img, det_in, sf
+        det_in, sf = pp.det_resize(img, tight=True)    # 32 의 배수까지만 패딩
+        h, w = det_in.shape[:2]
+        shp = (480, 640) if (h <= 480 and w <= 640) else (640, 480) if (h <= 640 and w <= 480) else SQ
+        if shp not in Pipeline.avail:
+            shp = SQ
+        if (h, w) != shp:
+            canvas = np.full(shp + (3,), 114, np.uint8)
+            canvas[:h, :w] = det_in
+            det_in = canvas
         return img, det_in, sf
 
     @staticmethod
@@ -168,23 +209,28 @@ class Pipeline:
     def _det_loop(self):
         s = self.det_stream
         while True:
-            jobs = _take(self.det_q, self.det_bs)
-            det = self.det
-            if self.fast and (self.prefer_fast or len(jobs) + self.det_q.qsize() >= FAST_AT):
-                det = self.fast
-                self.fast_batches += 1
-            try:
-                scores, boxes = det([j.det_in for j in jobs], s)
-                list(self.cpu.map(self._crop, jobs, scores.tolist(), boxes))
-            except Exception as e:  # noqa: BLE001
-                self.errors += len(jobs)
-                jlog("det_error", error=repr(e), batch=len(jobs))
+            taken = _take(self.det_q, self.det_bs)
+            fast_on = self.prefer_fast or len(taken) + self.det_q.qsize() >= FAST_AT
+            groups: dict = {}
+            for j in taken:                      # 같은 입력 크기끼리 묶는다
+                groups.setdefault(j.det_in.shape[:2], []).append(j)
+            for shp, jobs in groups.items():
+                det = self.dets.get(shp) or self.det
+                if fast_on and self.fasts.get(shp):
+                    det = self.fasts[shp]
+                    self.fast_batches += 1
+                try:
+                    scores, boxes = det([j.det_in for j in jobs], s)
+                    list(self.cpu.map(self._crop, jobs, scores.tolist(), boxes))
+                except Exception as e:  # noqa: BLE001
+                    self.errors += len(jobs)
+                    jlog("det_error", error=repr(e), batch=len(jobs))
+                    for j in jobs:
+                        _resolve(j, exc=e)
+                    continue
                 for j in jobs:
-                    _resolve(j, exc=e)
-                continue
-            for j in jobs:
-                j.det_in = None
-                self.pose_q.put(j)
+                    j.det_in = None
+                    self.pose_q.put(j)
 
     def _pose_loop(self):
         s = self.pose_stream
@@ -201,6 +247,26 @@ class Pipeline:
                 jlog("pose_error", error=repr(e), batch=len(jobs))
                 for j in jobs:
                     _resolve(j, exc=e)
+
+
+class ScaleSignal:
+    """확장 필요 판단 (순수 로직): 대당 도착 속도 a 가 SCALE_OUT_RPS 이상으로 SCALE_OUT_AFTER_S 초 이어지거나
+    a >= BUSY_RPS(또는 과부하)이면 즉시 True. 큰 과부하를 겪은 뒤(축소 대상)에는 지속 조건을 끈다."""
+    def __init__(self):
+        self.high_s = 0.0
+        self.low_s = 0.0
+
+    def update(self, a: float, dt: float, overloaded: bool, peaked: bool) -> bool:
+        if a >= SCALE_OUT_RPS:
+            self.high_s += dt
+            self.low_s = 0.0
+        else:
+            self.low_s += dt
+            if self.low_s >= SCALE_OUT_RESET_S:
+                self.high_s = 0.0
+        if a >= BUSY_RPS or (overloaded and a >= SCALE_OUT_RPS):
+            return True
+        return (not peaked) and a >= SCALE_OUT_RPS and self.high_s >= SCALE_OUT_AFTER_S
 
 
 class Server:
@@ -279,6 +345,7 @@ class Server:
         """2초마다: 들어오는 속도 대 처리 속도로 과부하 정도를 판단하고, 한가 표시를 갱신한다."""
         last_a, last_d, last_t = 0, 0, time.time()
         quiet = 0.0                # 요청이 거의 없던 시간 (초)
+        sig = ScaleSignal()
         while True:
             await asyncio.sleep(2)
             if not self.pipe:
@@ -295,6 +362,8 @@ class Server:
                                        and not self.stopping)
             if self.idle_after_peak:   # 로그 지표 필터가 이 줄을 세어 GPU 0대 축소 경보를 울린다
                 jlog("idle_after_peak", quiet_s=round(quiet), rejected=self.cnt["rejected"])
+            elif sig.update(a, dt, self.overloaded, self.cnt["rejected"] >= PEAK_REJECTS) and not self.stopping:
+                jlog("scale_out", rate=round(a, 1), high_s=round(sig.high_s))   # 로그 지표 필터 → 확장 경보
 
     async def _stats(self, app):
         last_done, last_t = 0, time.time()

@@ -163,8 +163,20 @@ class PoseWrapper(nn.Module):
         return locs, val
 
 
+class DetWrapperTopHW(DetWrapperTop):
+    """DetWrapperTop 을 고정 크기 (H,W) 입력용으로 (패딩을 줄인 검출: 640×480 · 480×640).
+    앵커 좌표만 (H,W) 격자로 다시 만들고, 상자는 기준처럼 640 으로 자른다 → 같은 배율이면 상자가 같다."""
+
+    def __init__(self, det, h, w):
+        super().__init__(det)
+        sizes = [(h // s, w // s) for s in (8, 16, 32)]
+        priors = self.head.prior_generator.grid_priors(sizes, device="cpu", with_stride=False)
+        self.points = torch.cat(priors, 0)[:, :2].clone()
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--top-shape", default="", help="H,W 고정 크기 det_top_HxW.onnx 만 내보내기 (예: 480,640)")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--opset", type=int, default=17)
     ap.add_argument("--dyn-only", action="store_true", help="가변 크기 det_dyn.onnx 만 내보내기")
@@ -175,6 +187,15 @@ def main():
     det, pose = load_models("cpu")
     det.eval()
     pose.eval()
+    if args.top_shape:
+        h, w = map(int, args.top_shape.split(","))
+        m = DetWrapperTopHW(det, h, w).eval()
+        with torch.no_grad():
+            torch.onnx.export(m, torch.rand(1, 3, h, w) * 255, str(args.out / f"det_top_{h}x{w}.onnx"),
+                              input_names=["img"], output_names=["score", "box"], opset_version=args.opset,
+                              dynamic_axes={"img": {0: "n"}, "score": {0: "n"}, "box": {0: "n"}})
+        print("exported", h, w)
+        return
     if args.top_only:
         import cv2
         import numpy as np

@@ -221,54 +221,65 @@ Resources:
       ResourceId: !Sub "service/${Cluster}/${Service.Name}"
       MinCapacity: 0           # 한가 구간에 0대까지 (평소 축소는 하지 않음 — 아래 정책들)
       MaxCapacity: !Ref MaxTasks
-  ScalingPolicy:
-    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+  # 확장은 서버 로그가 맡는다(ALB 지표는 1~3분 늦어 피크 뒤에 되살아나는 문제가 있어 쓰지 않음):
+  # 태스크 1대가 초당 4건 이상을 3분 이어 받거나 과부하면 서버가 2초마다 "scale_out" 로그 → 지표 → 경보 → 최대 대수.
+  # 한가 신호가 같은 1분 구간에 있으면 확장 경보를 누른다.
+  ScaleOutMetric:
+    Type: AWS::Logs::MetricFilter
     Properties:
-      PolicyName: requests-per-target
-      PolicyType: TargetTrackingScaling
-      ScalingTargetId: !Ref Scaling
-      TargetTrackingScalingPolicyConfiguration:
-        TargetValue: 700       # 대상 1개가 1분에 받는 요청 수. L4 1대 처리 한계 추정 900~1,300건/분의 약 60~75%
-        ScaleOutCooldown: 30
-        ScaleInCooldown: 120
-        DisableScaleIn: true   # 축소는 한가 경보만 맡는다 (부하 중 대수를 줄이지 않음)
-        PredefinedMetricSpecification:
-          PredefinedMetricType: ALBRequestCountPerTarget
-          ResourceLabel: !Sub "${Alb.LoadBalancerFullName}/${Targets.TargetGroupFullName}"
-
-  # 빠른 확장: 목표 추적은 3분 연속 초과해야 움직이고 새 GPU 인스턴스는 뜨는 데 수 분 걸리므로,
-  # 2단계가 시작되면(1분 확인) 바로 최대 대수로 늘려 3단계 시작 전에 준비를 끝낸다
-  # (여러 정책이 있으면 가장 큰 용량을 고른다 — 축소는 아래 한가 경보가 맡는다)
+      LogGroupName: !Ref Logs
+      FilterPattern: '{ $.event = "scale_out" }'
+      MetricTransformations:
+        - MetricName: ScaleOutSignal
+          MetricNamespace: !Sub "exam-r${RunId}-pose3d"
+          MetricValue: "1"
+          Unit: Count
   FastScaleOut:
     Type: AWS::ApplicationAutoScaling::ScalingPolicy
     Properties:
-      PolicyName: fast-scale-out
+      PolicyName: log-scale-out
       PolicyType: StepScaling
       ScalingTargetId: !Ref Scaling
       StepScalingPolicyConfiguration:
-        AdjustmentType: ChangeInCapacity
+        AdjustmentType: ExactCapacity
         Cooldown: 60
         MetricAggregationType: Maximum
         StepAdjustments:
-          - {MetricIntervalLowerBound: 0, ScalingAdjustment: 8}     # 최대(8대)까지 한 번에
+          - {MetricIntervalLowerBound: 0, ScalingAdjustment: !Ref MaxTasks}
   FastScaleOutAlarm:
     Type: AWS::CloudWatch::Alarm
+    DependsOn: [ScaleOutMetric, IdleMetric]
     Properties:
-      AlarmName: !Sub "exam-r${RunId}-requests-high"
-      Namespace: AWS/ApplicationELB
-      MetricName: RequestCountPerTarget
-      Dimensions:
-        - {Name: TargetGroup, Value: !GetAtt Targets.TargetGroupFullName}
-      Statistic: Sum
-      Period: 60
+      AlarmName: !Sub "exam-r${RunId}-scale-out-signal"
+      Metrics:
+        - Id: so
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Sub "exam-r${RunId}-pose3d"
+              MetricName: ScaleOutSignal
+            Period: 60
+            Stat: Sum
+        - Id: idle
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Sub "exam-r${RunId}-pose3d"
+              MetricName: IdleAfterPeak
+            Period: 60
+            Stat: Sum
+        - Id: out
+          ReturnData: true
+          Expression: "IF(FILL(idle,0) > 0, 0, FILL(so,0))"
+          Label: scale-out-unless-idle
       EvaluationPeriods: 1
-      Threshold: 400        # 대상 1개가 1분에 400건 초과 = 2단계(분당 1,000건) 시작. 3단계(분당 10,000건) 전에 8대를 맞춘다
-      ComparisonOperator: GreaterThanThreshold
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref FastScaleOut]
 
   # 한가해지면 GPU 0대로: 한가 구간(분당 100건) 요청은 성공률 채점에서 빠지고 비용만 센다.
-  # 서버가 큰 과부하(누적 거절 2,000건 이상)를 겪은 뒤 15초 넘게 요청이 거의 없으면 "idle_after_peak" 로그를
+  # 서버가 큰 과부하(누적 거절 2,000건 이상)를 겪은 뒤 10초 넘게 요청이 거의 없으면 "idle_after_peak" 로그를
   # 2초마다 남긴다 → 로그 지표 필터 → 경보(1분) → 서비스·인스턴스를 0대로. 1단계(분당 100건)는 과부하 전이라 줄지 않는다.
   # 목표 추적·관리형 확장은 축소에 15분이 걸려 6분짜리 한가 구간에 맞지 않는다.
   IdleMetric:
